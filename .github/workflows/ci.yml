@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Keep in step with the lightvgl-sys version in Cargo.lock; --locked fails on a mismatch.
+  LIGHTVGL_SYS_REF: v9.5.5
+
+concurrency:
+  # Per PR, so a new push cancels the older run; per run on master, so no push is dropped.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  codegen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: lv_codegen
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+
+  main:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        # Cargo reads .cargo/config.toml from the current folder, so run from inside the crate.
+        working-directory: lv_bevy_ecs
+    steps:
+      # Cargo.toml depends on path = "../lightvgl-sys", so check both repos out side by side.
+      - uses: actions/checkout@v7
+        with:
+          path: lv_bevy_ecs
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: SakiiCode/lightvgl-sys
+          ref: ${{ env.LIGHTVGL_SYS_REF }}
+          path: lightvgl-sys
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+      - name: Install SDL2 and libclang
+        run: sudo apt-get update && sudo apt-get install -y libsdl2-dev libclang-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: lv_bevy_ecs
+          # PR runs read the cache but do not fill the repo's cache quota.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: cargo test --locked --lib --tests
+      - run: cargo test --locked --doc
+      - run: >-
+          cargo build --locked
+          --example async --example basic --example binding_test
+          --example custom_logging --example fonts
+      - run: cargo build --locked --example widgets_demo --features demos
+      - run: cargo build --locked --example defmt --features defmt
+      - run: cargo build --locked --no-default-features --example no_ecs
+      # Same feature set as [package.metadata.docs.rs] in Cargo.toml; keep the two in step.
+      - run: cargo check --locked --features use-vendored-config,lvgl-alloc,demos
