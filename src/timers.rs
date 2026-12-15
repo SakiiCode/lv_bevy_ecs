@@ -53,7 +53,14 @@ use lightvgl_sys::{lv_timer_get_user_data, lv_timer_t};
 #[cfg_attr(feature = "ecs", component(storage = "SparseSet"))]
 pub struct Timer {
     raw: NonNull<lv_timer_t>,
+    // Heap-allocated so its address stays fixed when the Timer moves: LVGL
+    // keeps this pointer as the timer's user data.
+    data: *mut TimerData,
+}
+
+struct TimerData {
     schedule: Schedule,
+    world: NonNull<World>,
 }
 
 impl Drop for Timer {
@@ -61,6 +68,7 @@ impl Drop for Timer {
         unsafe {
             crate::info!("Dropping Timer");
             lightvgl_sys::lv_timer_delete(self.raw.as_ptr());
+            drop(Box::from_raw(self.data));
         }
     }
 }
@@ -70,25 +78,28 @@ unsafe impl Sync for Timer {}
 
 impl Timer {
     pub fn new(world: &mut World, period: Duration) -> Option<Self> {
-        let mut schedule = Schedule::default();
+        let data = Box::into_raw(Box::new(TimerData {
+            schedule: Schedule::default(),
+            world: NonNull::from(world),
+        }));
         unsafe {
             let timer = lightvgl_sys::lv_timer_create(
                 Some(timer_trampoline),
                 u32::try_from(period.as_millis()).unwrap(),
-                Box::into_raw(Box::new((&mut schedule, world))).cast(),
+                data.cast(),
             );
-            let ptr = NonNull::new(timer);
-            Some(Self {
-                raw: ptr?,
-                schedule,
-            })
+            let Some(raw) = NonNull::new(timer) else {
+                drop(Box::from_raw(data));
+                return None;
+            };
+            Some(Self { raw, data })
         }
     }
 
     #[expect(clippy::impl_trait_in_params)]
     #[inline]
     pub fn add_systems<M>(&mut self, system: impl IntoScheduleConfigs<ScheduleSystem, M>) {
-        self.schedule.add_systems(system);
+        unsafe { (*self.data).schedule.add_systems(system); }
     }
 }
 
@@ -96,8 +107,8 @@ unsafe extern "C" fn timer_trampoline(timer: *mut lv_timer_t) {
     unsafe {
         let user_data = lv_timer_get_user_data(timer);
         if !user_data.is_null() {
-            let (schedule, world) = &mut *(user_data.cast::<(&mut Schedule, &mut World)>());
-            schedule.run(world);
+            let data = &mut *user_data.cast::<TimerData>();
+            data.schedule.run(data.world.as_mut());
         } else {
             crate::warn!("Timer callback user data was null, this should never happen!");
         }
